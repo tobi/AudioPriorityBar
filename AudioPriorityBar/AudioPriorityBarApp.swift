@@ -10,10 +10,39 @@ struct AudioPriorityBarApp: App {
             MenuBarView()
                 .environmentObject(audioManager)
         } label: {
-            Image(systemName: "speaker.wave.2.fill")
+            // Speaker + list lines ("audio priority list"), so it's not
+            // mistaken for the system Sound control's speaker icon.
+            Image(nsImage: Self.menuBarIcon)
         }
         .menuBarExtraStyle(.window)
     }
+
+    /// Two SF Symbols drawn into one template image. A single image is used
+    /// because MenuBarExtra labels don't reliably lay out multi-view stacks.
+    static let menuBarIcon: NSImage = {
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        guard
+            let speaker = NSImage(systemSymbolName: "speaker.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(config),
+            let lines = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        else {
+            return NSImage(systemSymbolName: "speaker.fill", accessibilityDescription: "Audio Priority Bar")!
+        }
+        let gap: CGFloat = 2
+        let size = NSSize(width: speaker.size.width + gap + lines.size.width,
+                          height: max(speaker.size.height, lines.size.height))
+        let image = NSImage(size: size, flipped: false) { _ in
+            speaker.draw(in: NSRect(x: 0, y: (size.height - speaker.size.height) / 2,
+                                    width: speaker.size.width, height: speaker.size.height))
+            lines.draw(in: NSRect(x: speaker.size.width + gap, y: (size.height - lines.size.height) / 2,
+                                  width: lines.size.width, height: lines.size.height))
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Audio Priority Bar"
+        return image
+    }()
 }
 
 struct MenuBarLabel: View {

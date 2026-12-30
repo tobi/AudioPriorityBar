@@ -1,6 +1,7 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import AppKit
 
 final class AudioDeviceService {
     var onDeviceListChanged: (() -> Void)?
@@ -690,6 +691,218 @@ final class AudioDeviceService {
 
         guard status == noErr, let cfUID = uid?.takeRetainedValue() else { return nil }
         return cfUID as String
+    }
+
+    // MARK: - Active Audio Apps (CoreAudio Process List, macOS 14.2+)
+
+    func getActiveAudioUsage(
+        defaultInputId: AudioObjectID?,
+        defaultOutputId: AudioObjectID?
+    ) -> ActiveAudioUsageSnapshot {
+        guard #available(macOS 14.2, *) else {
+            return .empty
+        }
+
+        var listAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        guard AudioObjectHasProperty(AudioObjectID(kAudioObjectSystemObject), &listAddress) else {
+            return .empty
+        }
+
+        var dataSize: UInt32 = 0
+        var status = AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &listAddress,
+            0,
+            nil,
+            &dataSize
+        )
+        guard status == noErr, dataSize > 0 else { return .empty }
+
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        var processIDs = [AudioObjectID](repeating: 0, count: count)
+        status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &listAddress,
+            0,
+            nil,
+            &dataSize,
+            &processIDs
+        )
+        guard status == noErr else { return .empty }
+
+        let selfBundleID = Bundle.main.bundleIdentifier
+        var inputMap: [AudioObjectID: [String: ActiveAudioApp]] = [:]
+        var outputMap: [AudioObjectID: [String: ActiveAudioApp]] = [:]
+        var hasSystemVoice = false
+
+        for processObjectID in processIDs {
+            let isRunningInput = getUInt32Property(
+                deviceId: processObjectID,
+                selector: kAudioProcessPropertyIsRunningInput,
+                scope: kAudioObjectPropertyScopeGlobal
+            ) != 0
+            let isRunningOutput = getUInt32Property(
+                deviceId: processObjectID,
+                selector: kAudioProcessPropertyIsRunningOutput,
+                scope: kAudioObjectPropertyScopeGlobal
+            ) != 0
+
+            guard isRunningInput || isRunningOutput else { continue }
+
+            let pid = getProcessPID(processObjectID)
+            let bundleID = getProcessBundleID(processObjectID)
+
+            // Ignore our own app and CoreAudio system daemon
+            if let bundleID, bundleID == selfBundleID || bundleID == "com.apple.audio.coreaudiod" {
+                continue
+            }
+
+            let resolvedName = resolveDisplayName(pid: pid, bundleID: bundleID)
+            guard !resolvedName.isEmpty else { continue }
+
+            let isSystemVoice = ActiveAudioApp.isSystemVoice(bundleID: bundleID, name: resolvedName)
+            if isSystemVoice {
+                hasSystemVoice = true
+            }
+
+            let appID = normalizedAppID(name: resolvedName, bundleID: bundleID)
+            let app = ActiveAudioApp(
+                id: appID,
+                name: resolvedName,
+                bundleID: bundleID,
+                isUsingInput: isRunningInput,
+                isUsingOutput: isRunningOutput,
+                isSystemVoiceSession: isSystemVoice
+            )
+
+            if isRunningInput {
+                var devices = getProcessDevices(processObjectID, scope: kAudioDevicePropertyScopeInput)
+                if devices.isEmpty, let defaultInputId {
+                    devices = [defaultInputId]
+                }
+                for devID in devices {
+                    inputMap[devID, default: [:]][appID] = app
+                }
+            }
+
+            if isRunningOutput {
+                var devices = getProcessDevices(processObjectID, scope: kAudioDevicePropertyScopeOutput)
+                if devices.isEmpty, let defaultOutputId {
+                    devices = [defaultOutputId]
+                }
+                for devID in devices {
+                    outputMap[devID, default: [:]][appID] = app
+                }
+            }
+        }
+
+        let sortedInputs = inputMap.mapValues { dict in
+            dict.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+        let sortedOutputs = outputMap.mapValues { dict in
+            dict.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+
+        return ActiveAudioUsageSnapshot(
+            inputAppsByDevice: sortedInputs,
+            outputAppsByDevice: sortedOutputs,
+            hasSystemVoiceSession: hasSystemVoice
+        )
+    }
+
+    private func getProcessPID(_ processObjectID: AudioObjectID) -> pid_t {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pid: pid_t = 0
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        let status = AudioObjectGetPropertyData(processObjectID, &address, 0, nil, &size, &pid)
+        return status == noErr ? pid : 0
+    }
+
+    private func getProcessBundleID(_ processObjectID: AudioObjectID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(processObjectID, &address) else { return nil }
+
+        var bundleID: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(processObjectID, &address, 0, nil, &size, &bundleID)
+        guard status == noErr, let cfID = bundleID?.takeRetainedValue() else { return nil }
+        let str = cfID as String
+        return str.isEmpty ? nil : str
+    }
+
+    private func getProcessDevices(_ processObjectID: AudioObjectID, scope: AudioObjectPropertyScope) -> [AudioObjectID] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyDevices,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(processObjectID, &address) else { return [] }
+
+        var size: UInt32 = 0
+        var status = AudioObjectGetPropertyDataSize(processObjectID, &address, 0, nil, &size)
+        guard status == noErr, size > 0 else { return [] }
+
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var devices = [AudioObjectID](repeating: 0, count: count)
+        status = AudioObjectGetPropertyData(processObjectID, &address, 0, nil, &size, &devices)
+        return status == noErr ? devices : []
+    }
+
+    private func resolveDisplayName(pid: pid_t, bundleID: String?) -> String {
+        if pid > 0, let runningApp = NSRunningApplication(processIdentifier: pid) {
+            // Walk up to outer .app bundle for Chrome / Electron / Zoom helper processes
+            if let url = runningApp.bundleURL {
+                let pathComponents = url.pathComponents
+                if let outerAppComponent = pathComponents.first(where: { $0.hasSuffix(".app") }) {
+                    let cleanName = String(outerAppComponent.dropLast(4))
+                    if !cleanName.isEmpty {
+                        return Self.cleanHelperSuffix(cleanName)
+                    }
+                }
+            }
+            if let localized = runningApp.localizedName, !localized.isEmpty {
+                return Self.cleanHelperSuffix(localized)
+            }
+        }
+
+        if let bundleID {
+            let lower = bundleID.lowercased()
+            if lower.contains("zoom") { return "Zoom" }
+            if lower.contains("chrome") { return "Google Chrome" }
+            if lower.contains("facetime") || lower.contains("avconferenced") { return "FaceTime" }
+            if lower.contains("safari") || lower.contains("webkit") { return "Safari" }
+            if lower.contains("siri") || lower.contains("assistantd") { return "Siri" }
+            if let last = bundleID.split(separator: ".").last {
+                return Self.cleanHelperSuffix(String(last))
+            }
+        }
+
+        return ""
+    }
+
+    private func normalizedAppID(name: String, bundleID: String?) -> String {
+        name.lowercased()
+    }
+
+    static func cleanHelperSuffix(_ rawName: String) -> String {
+        var name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = name.range(of: " Helper", options: .caseInsensitive) {
+            name = String(name[..<range.lowerBound])
+        }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     deinit {

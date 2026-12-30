@@ -161,4 +161,40 @@ final class AudioPriorityBarChangesTests: XCTestCase {
         manager.inputDevices = [btMic]
         XCTAssertNil(manager.bestNonBluetoothMic)
     }
+
+    // MARK: - Active Audio Apps & Anti-Fight macOS Yield Logic
+
+    func testCleanHelperSuffixNormalizesChromeAndElectronHelpers() {
+        XCTAssertEqual(AudioDeviceService.cleanHelperSuffix("Google Chrome Helper (Audio)"), "Google Chrome")
+        XCTAssertEqual(AudioDeviceService.cleanHelperSuffix("Discord Helper (Renderer)"), "Discord")
+        XCTAssertEqual(AudioDeviceService.cleanHelperSuffix("Zoom"), "Zoom")
+    }
+
+    func testSystemVoiceSessionDetectionIdentifiesAppleCallAndSiriProcesses() {
+        XCTAssertTrue(ActiveAudioApp.isSystemVoice(bundleID: "com.apple.FaceTime", name: "FaceTime"))
+        XCTAssertTrue(ActiveAudioApp.isSystemVoice(bundleID: "com.apple.avconferenced", name: "avconferenced"))
+        XCTAssertTrue(ActiveAudioApp.isSystemVoice(bundleID: "com.apple.Siri", name: "Siri"))
+        XCTAssertFalse(ActiveAudioApp.isSystemVoice(bundleID: "us.zoom.xos", name: "Zoom"))
+        XCTAssertFalse(ActiveAudioApp.isSystemVoice(bundleID: "com.google.Chrome", name: "Google Chrome"))
+    }
+
+    @MainActor
+    func testBluetoothGuardYieldsToMacOSVoiceCallsAndRapidOverrides() {
+        let manager = AudioManager()
+        let now = Date()
+
+        // Normal case: no system call, no recent correction -> guard may act
+        XCTAssertFalse(manager.shouldYieldBluetoothGuard(hasSystemVoiceSession: false, lastCorrectionDate: nil, now: now))
+
+        // Active FaceTime / Siri call -> yield to macOS
+        XCTAssertTrue(manager.shouldYieldBluetoothGuard(hasSystemVoiceSession: true, lastCorrectionDate: nil, now: now))
+
+        // Rapid override within 5s window -> yield instead of ping-ponging with macOS
+        let twoSecondsAgo = now.addingTimeInterval(-2.0)
+        XCTAssertTrue(manager.shouldYieldBluetoothGuard(hasSystemVoiceSession: false, lastCorrectionDate: twoSecondsAgo, now: now))
+
+        // After conflict window passes -> allowed again
+        let tenSecondsAgo = now.addingTimeInterval(-10.0)
+        XCTAssertFalse(manager.shouldYieldBluetoothGuard(hasSystemVoiceSession: false, lastCorrectionDate: tenSecondsAgo, now: now))
+    }
 }

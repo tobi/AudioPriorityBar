@@ -163,7 +163,9 @@ final class AudioManager: ObservableObject {
     @Published var isEditMode: Bool = false
     @Published var isCustomMode: Bool = false
     @Published var isBluetoothHiFiGuardEnabled: Bool = true
+    @Published var yieldedToSystemControl: Bool = false
     @Published var activeOutputMetrics: OutputAudioMetrics?
+    @Published var activeAudioUsage: ActiveAudioUsageSnapshot = .empty
     @Published var mutedDeviceIds: Set<AudioObjectID> = []
 
     let priorityManager = PriorityManager()
@@ -173,6 +175,8 @@ final class AudioManager: ObservableObject {
     private var connectedDeviceUIDs: Set<String> = []
     private var previousConnectedUIDs: Set<String> = []
     private var deviceChangeDebounceTask: Task<Void, Never>?
+    private var lastGuardCorrectionDate: Date?
+    private static let guardConflictWindowSeconds: TimeInterval = 5.0
 
     var activeOutputDevices: [AudioDevice] {
         switch currentMode {
@@ -219,6 +223,7 @@ final class AudioManager: ObservableObject {
         previousConnectedUIDs = connectedDeviceUIDs
         refreshVolumeAndMute()
         refreshOutputMetrics()
+        refreshActiveAudioUsage()
         setupListeners()
 
         if !isCustomMode {
@@ -301,9 +306,31 @@ final class AudioManager: ObservableObject {
         }
     }
 
+    func refreshActiveAudioUsage() {
+        let usage = deviceService.getActiveAudioUsage(
+            defaultInputId: currentInputId,
+            defaultOutputId: currentOutputId
+        )
+        if activeAudioUsage != usage {
+            activeAudioUsage = usage
+        }
+    }
+
+    func activeApps(for device: AudioDevice) -> [ActiveAudioApp] {
+        guard device.isConnected else { return [] }
+        switch device.type {
+        case .input:
+            return activeAudioUsage.inputAppsByDevice[device.audioObjectID] ?? []
+        case .output:
+            return activeAudioUsage.outputAppsByDevice[device.audioObjectID] ?? []
+        }
+    }
+
     func setBluetoothHiFiGuard(_ enabled: Bool) {
         isBluetoothHiFiGuardEnabled = enabled
         priorityManager.bluetoothHiFiGuard = enabled
+        yieldedToSystemControl = false
+        lastGuardCorrectionDate = nil
         if enabled && isActiveOutputBluetooth {
             applyHighestPriorityInput()
         }
@@ -315,9 +342,26 @@ final class AudioManager: ObservableObject {
             isBluetoothHiFiGuardEnabled = true
             priorityManager.bluetoothHiFiGuard = true
         }
+        yieldedToSystemControl = false
+        lastGuardCorrectionDate = nil
         if let bestMic = bestNonBluetoothMic {
             applyInputDevice(bestMic)
         }
+    }
+
+    /// Returns true when the guard should yield to macOS / user instead of fighting in a switch loop.
+    func shouldYieldBluetoothGuard(
+        hasSystemVoiceSession: Bool,
+        lastCorrectionDate: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        if hasSystemVoiceSession || yieldedToSystemControl {
+            return true
+        }
+        if let lastCorrectionDate, now.timeIntervalSince(lastCorrectionDate) < Self.guardConflictWindowSeconds {
+            return true
+        }
+        return false
     }
 
     func refreshVolumeAndMute() {
@@ -346,6 +390,8 @@ final class AudioManager: ObservableObject {
     func setMode(_ mode: OutputCategory) {
         currentMode = mode
         priorityManager.currentMode = mode
+        yieldedToSystemControl = false
+        lastGuardCorrectionDate = nil
         if !isCustomMode {
             applyHighestPriorityOutput()
             applyHighestPriorityInput()
@@ -355,6 +401,8 @@ final class AudioManager: ObservableObject {
     func setCustomMode(_ enabled: Bool) {
         isCustomMode = enabled
         priorityManager.isCustomMode = enabled
+        yieldedToSystemControl = false
+        lastGuardCorrectionDate = nil
         if !enabled {
             applyHighestPriorityOutput()
             applyHighestPriorityInput()
@@ -547,14 +595,24 @@ final class AudioManager: ObservableObject {
         }
         refreshVolumeAndMute()
         refreshOutputMetrics()
+        refreshActiveAudioUsage()
 
-        // Defend against macOS or call apps hijacking input to a Bluetooth mic while AirPods/BT output is active.
+        // Defend against call apps hijacking input to a Bluetooth mic while AirPods/BT output is active,
+        // without fighting macOS system calls (FaceTime/Siri) or explicit user overrides in Control Center.
         if !isCustomMode && isBluetoothHiFiGuardEnabled && isActiveOutputBluetooth {
             if let inputId = currentInputId,
                deviceService.getTransportKind(deviceId: inputId).isBluetooth,
                let bestMic = bestNonBluetoothMic,
                bestMic.audioObjectID != inputId {
-                applyInputDevice(bestMic)
+                if shouldYieldBluetoothGuard(
+                    hasSystemVoiceSession: activeAudioUsage.hasSystemVoiceSession,
+                    lastCorrectionDate: lastGuardCorrectionDate
+                ) {
+                    yieldedToSystemControl = true
+                } else {
+                    lastGuardCorrectionDate = Date()
+                    applyInputDevice(bestMic)
+                }
             }
         }
     }
@@ -565,8 +623,15 @@ final class AudioManager: ObservableObject {
 
         let newlyConnectedUIDs = connectedDeviceUIDs.subtracting(oldConnectedUIDs)
         previousConnectedUIDs = connectedDeviceUIDs
+        refreshActiveAudioUsage()
 
-        if !isCustomMode {
+        // Reset yield state when hardware topology changes (e.g. headphones reconnected).
+        if !newlyConnectedUIDs.isEmpty {
+            yieldedToSystemControl = false
+            lastGuardCorrectionDate = nil
+        }
+
+        if !isCustomMode && !activeAudioUsage.hasSystemVoiceSession {
             autoSwitchModeIfNeeded(newlyConnectedUIDs: newlyConnectedUIDs)
             applyHighestPriorityOutput()
             applyHighestPriorityInput()

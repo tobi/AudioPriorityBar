@@ -114,6 +114,13 @@ struct MenuBarView: View {
                 .animation(.smooth(duration: 0.2), value: audioManager.isEditMode)
         }
         .frame(width: 340)
+        .task {
+            // Poll active audio apps only while the popover is visible (cancels automatically on close).
+            while !Task.isCancelled {
+                audioManager.refreshActiveAudioUsage()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
     }
 }
 
@@ -632,6 +639,12 @@ struct BluetoothHiFiBannerView: View {
     }
 
     private var subtitleText: String {
+        if audioManager.activeAudioUsage.hasSystemVoiceSession {
+            return "macOS call active — respecting system routing"
+        }
+        if audioManager.yieldedToSystemControl {
+            return "Yielded to macOS (click Fix to switch back)"
+        }
         if audioManager.isActiveOutputBluetooth && audioManager.isActiveInputBluetooth {
             return "Bluetooth mic active (adds latency)"
         }

@@ -149,6 +149,10 @@ struct DraggableDeviceRow: View {
     var isMuted: Bool {
         device.isConnected && audioManager.isDeviceMuted(device)
     }
+
+    var activeApps: [ActiveAudioApp] {
+        audioManager.activeApps(for: device)
+    }
     
     private func calculateTarget(offset: CGFloat) -> Int? {
         let rowsOffset = Int(round(offset / rowHeight))
@@ -194,34 +198,53 @@ struct DraggableDeviceRow: View {
                 .animation(.easeInOut(duration: 0.12), value: isDragging)
             }
 
-            // Device name - use HStack with tap gesture instead of Button to not interfere with drag
+            // Device name + active apps using this device
             HStack(spacing: 8) {
-                Text(device.name)
-                    .font(.system(size: 13, weight: .regular))
-                    .strikethrough(isNeverUse, color: .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .foregroundColor(isGrayed || isNeverUse ? .secondary : .primary)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(device.name)
+                            .font(.system(size: 13, weight: .regular))
+                            .strikethrough(isNeverUse, color: .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .foregroundColor(isGrayed || isNeverUse ? .secondary : .primary)
 
-                if let icon = statusIcon {
-                    Image(systemName: icon)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary.opacity(0.7))
-                }
+                        if let icon = statusIcon {
+                            Image(systemName: icon)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary.opacity(0.7))
+                        }
 
-                if let lastSeen = lastSeenText {
-                    Text(lastSeen)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary.opacity(0.6))
-                }
+                        if let lastSeen = lastSeenText {
+                            Text(lastSeen)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary.opacity(0.6))
+                        }
 
-                if isMuted {
-                    Text("Muted")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .mutedBadgeSurface()
+                        if isMuted {
+                            Text("Muted")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .mutedBadgeSurface()
+                        }
+                    }
+
+                    if !activeApps.isEmpty {
+                        let appList = activeApps.map(\.name).joined(separator: ", ")
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(device.type == .input ? Color.orange : Color.green)
+                                .frame(width: 5, height: 5)
+                            Text(appList)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .help("In use by: \(appList)")
+                    }
                 }
 
                 Spacer(minLength: 12)

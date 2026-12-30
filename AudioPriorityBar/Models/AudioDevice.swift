@@ -64,6 +64,47 @@ enum AudioTransportKind: Equatable, Hashable {
     }
 }
 
+struct ActiveAudioApp: Identifiable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let bundleID: String?
+    let isUsingInput: Bool
+    let isUsingOutput: Bool
+    let isSystemVoiceSession: Bool
+
+    static let systemVoiceBundlePrefixes: [String] = [
+        "com.apple.FaceTime",
+        "com.apple.avconferenced",
+        "com.apple.TelephonyUtilities",
+        "com.apple.callservicesd",
+        "com.apple.Siri",
+        "com.apple.assistantd"
+    ]
+
+    static func isSystemVoice(bundleID: String?, name: String) -> Bool {
+        if let bundleID {
+            let lower = bundleID.lowercased()
+            if systemVoiceBundlePrefixes.contains(where: { lower.hasPrefix($0.lowercased()) }) {
+                return true
+            }
+        }
+        let lowerName = name.lowercased()
+        return lowerName == "facetime" || lowerName == "siri" || lowerName == "avconferenced"
+    }
+}
+
+struct ActiveAudioUsageSnapshot: Equatable {
+    let inputAppsByDevice: [AudioObjectID: [ActiveAudioApp]]
+    let outputAppsByDevice: [AudioObjectID: [ActiveAudioApp]]
+    let hasSystemVoiceSession: Bool
+
+    static let empty = ActiveAudioUsageSnapshot(
+        inputAppsByDevice: [:],
+        outputAppsByDevice: [:],
+        hasSystemVoiceSession: false
+    )
+}
+
 struct OutputAudioMetrics: Equatable {
     let sampleRateHz: Double
     let latencyMs: Double

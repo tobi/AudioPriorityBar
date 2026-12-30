@@ -20,25 +20,33 @@ struct DeviceListView: View {
     private let rowHeight: CGFloat = 32
 
     var body: some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 4) {
+                deviceRows
+            }
+        } else {
+            deviceRows
+        }
+        #else
+        deviceRows
+        #endif
+    }
+
+    private var deviceRows: some View {
         VStack(spacing: 4) {
             ForEach(Array(devices.enumerated()), id: \.element.id) { index, device in
                 DraggableDeviceRow(
                     device: device,
                     index: index,
                     totalCount: devices.count,
-                    isSelected: device.id == currentDeviceId,
+                    isSelected: device.isConnected && device.audioObjectID == currentDeviceId,
                     onSelect: { onSelect(device) },
                     showCategoryPicker: showCategoryPicker,
                     onHide: onHide,
                     onUnhide: onUnhide,
                     isHiddenSection: isHiddenSection,
                     category: category,
-                    onMoveUp: index > 0 ? {
-                        onMove(IndexSet(integer: index), index - 1)
-                    } : nil,
-                    onMoveDown: index < devices.count - 1 ? {
-                        onMove(IndexSet(integer: index), index + 2)
-                    } : nil,
                     isDragging: draggingIndex == index,
                     isDropTarget: isDropTarget(for: index),
                     isDropTargetBelow: isDropTargetBelow(for: index),
@@ -91,8 +99,6 @@ struct DraggableDeviceRow: View {
     var onUnhide: ((AudioDevice) -> Void)?
     var isHiddenSection: Bool = false
     var category: OutputCategory? = nil
-    var onMoveUp: (() -> Void)?
-    var onMoveDown: (() -> Void)?
     let isDragging: Bool
     var isDropTarget: Bool = false
     var isDropTargetBelow: Bool = false
@@ -143,6 +149,10 @@ struct DraggableDeviceRow: View {
     var isMuted: Bool {
         device.isConnected && audioManager.isDeviceMuted(device)
     }
+
+    var activeApps: [ActiveAudioApp] {
+        audioManager.activeApps(for: device)
+    }
     
     private func calculateTarget(offset: CGFloat) -> Int? {
         let rowsOffset = Int(round(offset / rowHeight))
@@ -188,34 +198,53 @@ struct DraggableDeviceRow: View {
                 .animation(.easeInOut(duration: 0.12), value: isDragging)
             }
 
-            // Device name - use HStack with tap gesture instead of Button to not interfere with drag
+            // Device name + active apps using this device
             HStack(spacing: 8) {
-                Text(device.name)
-                    .font(.system(size: 13, weight: .regular))
-                    .strikethrough(isNeverUse, color: .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .foregroundColor(isGrayed || isNeverUse ? .secondary : .primary)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(device.name)
+                            .font(.system(size: 13, weight: .regular))
+                            .strikethrough(isNeverUse, color: .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .foregroundColor(isGrayed || isNeverUse ? .secondary : .primary)
 
-                if let icon = statusIcon {
-                    Image(systemName: icon)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary.opacity(0.7))
-                }
+                        if let icon = statusIcon {
+                            Image(systemName: icon)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary.opacity(0.7))
+                        }
 
-                if let lastSeen = lastSeenText {
-                    Text(lastSeen)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary.opacity(0.6))
-                }
+                        if let lastSeen = lastSeenText {
+                            Text(lastSeen)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary.opacity(0.6))
+                        }
 
-                if isMuted {
-                    Text("Muted")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.red))
+                        if isMuted {
+                            Text("Muted")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .mutedBadgeSurface()
+                        }
+                    }
+
+                    if !activeApps.isEmpty {
+                        let appList = activeApps.map(\.name).joined(separator: ", ")
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(device.type == .input ? Color.orange : Color.green)
+                                .frame(width: 5, height: 5)
+                            Text(appList)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .help("In use by: \(appList)")
+                    }
                 }
 
                 Spacer(minLength: 12)
@@ -320,15 +349,12 @@ struct DraggableDeviceRow: View {
         }
         .padding(.leading, 8)
         .padding(.trailing, 10)
-        .padding(.vertical, 5)
-        .opacity(isDragging ? 0.5 : (isGrayed ? 0.6 : 1.0))
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(isSelected && !isDisconnected ? Color.accentColor.opacity(0.12) : (isHovering ? Color.primary.opacity(0.06) : Color.clear))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(isSelected && !isDisconnected ? Color.accentColor.opacity(0.8) : Color.clear, lineWidth: 1.5)
+        .padding(.vertical, 6)
+        .opacity(isDragging ? 0.65 : (isGrayed ? 0.6 : 1.0))
+        .deviceRowSurface(
+            isActive: isSelected && !isDisconnected,
+            isHovering: isHovering,
+            isDragging: isDragging
         )
         // Drop indicator above this row
         .overlay(alignment: .top) {
@@ -351,11 +377,6 @@ struct DraggableDeviceRow: View {
                 isHovering = hovering
             }
         }
-        // Highlight the dragged row with a border instead of moving it
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(isDragging ? Color.accentColor : Color.clear, lineWidth: 2)
-        )
         .scaleEffect(isDragging ? 1.02 : 1.0)
         .animation(.easeInOut(duration: 0.15), value: isHovering)
         .animation(.easeInOut(duration: 0.15), value: isSelected)
@@ -400,5 +421,60 @@ struct DropIndicatorLine: View {
                 .frame(height: 2)
         }
         .padding(.horizontal, 2)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func deviceRowSurface(isActive: Bool, isHovering: Bool, isDragging: Bool) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            if isDragging {
+                self.glassEffect(
+                    .regular.tint(.accentColor.opacity(0.32)),
+                    in: .rect(cornerRadius: 12)
+                )
+            } else if isActive {
+                self.glassEffect(
+                    .regular.tint(.accentColor.opacity(0.22)).interactive(),
+                    in: .rect(cornerRadius: 12)
+                )
+            } else {
+                self.background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(isHovering ? Color.primary.opacity(0.06) : Color.clear)
+                )
+            }
+        } else {
+            legacyDeviceRowSurface(isActive: isActive, isHovering: isHovering, isDragging: isDragging)
+        }
+        #else
+        legacyDeviceRowSurface(isActive: isActive, isHovering: isHovering, isDragging: isDragging)
+        #endif
+    }
+
+    private func legacyDeviceRowSurface(isActive: Bool, isHovering: Bool, isDragging: Bool) -> some View {
+        self
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(isActive ? Color.accentColor.opacity(0.12) : (isHovering ? Color.primary.opacity(0.06) : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(isDragging ? Color.accentColor : (isActive ? Color.accentColor.opacity(0.8) : Color.clear), lineWidth: isDragging ? 2 : 1.5)
+            )
+    }
+
+    @ViewBuilder
+    func mutedBadgeSurface() -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            self.glassEffect(.regular.tint(.red.opacity(0.85)), in: .capsule)
+        } else {
+            self.background(Capsule().fill(Color.red))
+        }
+        #else
+        self.background(Capsule().fill(Color.red))
+        #endif
     }
 }

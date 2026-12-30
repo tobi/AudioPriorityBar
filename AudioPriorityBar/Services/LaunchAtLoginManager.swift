@@ -1,12 +1,17 @@
 import Foundation
 import ServiceManagement
+import OSLog
 
 @MainActor
-class LaunchAtLoginManager: ObservableObject {
+final class LaunchAtLoginManager: ObservableObject {
     static let shared = LaunchAtLoginManager()
-    
+
+    private let logger = Logger(subsystem: "app.audioprioritybar", category: "LaunchAtLogin")
+    private var isSyncing = false
+
     @Published var isEnabled: Bool {
         didSet {
+            guard !isSyncing, isEnabled != oldValue else { return }
             if isEnabled {
                 enableLaunchAtLogin()
             } else {
@@ -14,48 +19,38 @@ class LaunchAtLoginManager: ObservableObject {
             }
         }
     }
-    
+
     private init() {
-        // Check current status
-        if #available(macOS 13.0, *) {
-            isEnabled = SMAppService.mainApp.status == .enabled
-        } else {
-            isEnabled = false
-        }
+        isEnabled = SMAppService.mainApp.status == .enabled
     }
-    
+
     private func enableLaunchAtLogin() {
-        if #available(macOS 13.0, *) {
-            do {
-                try SMAppService.mainApp.register()
-            } catch {
-                print("Failed to enable launch at login: \(error)")
-                // Revert the toggle if registration fails
-                DispatchQueue.main.async {
-                    self.isEnabled = false
-                }
-            }
+        do {
+            try SMAppService.mainApp.register()
+        } catch {
+            logger.error("Failed to enable launch at login: \(error.localizedDescription, privacy: .public)")
+            syncStatus(false)
         }
     }
-    
+
     private func disableLaunchAtLogin() {
-        if #available(macOS 13.0, *) {
-            do {
-                try SMAppService.mainApp.unregister()
-            } catch {
-                print("Failed to disable launch at login: \(error)")
-            }
+        do {
+            try SMAppService.mainApp.unregister()
+        } catch {
+            logger.error("Failed to disable launch at login: \(error.localizedDescription, privacy: .public)")
+            syncStatus(true)
         }
     }
-    
+
     func refresh() {
-        if #available(macOS 13.0, *) {
-            let newStatus = SMAppService.mainApp.status == .enabled
-            if newStatus != isEnabled {
-                // Update without triggering didSet
-                _isEnabled = Published(wrappedValue: newStatus)
-            }
-        }
+        let newStatus = SMAppService.mainApp.status == .enabled
+        syncStatus(newStatus)
+    }
+
+    private func syncStatus(_ newValue: Bool) {
+        guard isEnabled != newValue else { return }
+        isSyncing = true
+        isEnabled = newValue
+        isSyncing = false
     }
 }
-

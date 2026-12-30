@@ -7,31 +7,25 @@ struct StoredDevice: Codable, Equatable {
     var lastSeen: Date
 
     var lastSeenRelative: String {
-        let now = Date()
-        let interval = now.timeIntervalSince(lastSeen)
+        let interval = Date().timeIntervalSince(lastSeen)
 
         if interval < 60 {
             return "now"
         } else if interval < 3600 {
-            let mins = Int(interval / 60)
-            return "\(mins)m ago"
+            return "\(Int(interval / 60))m ago"
         } else if interval < 86400 {
-            let hours = Int(interval / 3600)
-            return "\(hours)h ago"
+            return "\(Int(interval / 3600))h ago"
         } else if interval < 604800 {
-            let days = Int(interval / 86400)
-            return "\(days)d ago"
+            return "\(Int(interval / 86400))d ago"
         } else if interval < 2592000 {
-            let weeks = Int(interval / 604800)
-            return "\(weeks)w ago"
+            return "\(Int(interval / 604800))w ago"
         } else {
-            let months = Int(interval / 2592000)
-            return "\(months)mo ago"
+            return "\(Int(interval / 2592000))mo ago"
         }
     }
 }
 
-class PriorityManager {
+final class PriorityManager {
     private let defaults = UserDefaults.standard
 
     private let inputPrioritiesKey = "inputPriorities"
@@ -40,43 +34,123 @@ class PriorityManager {
     private let deviceCategoriesKey = "deviceCategories"
     private let currentModeKey = "currentMode"
     private let customModeKey = "customMode"
-    private let hiddenDevicesKey = "hiddenDevices"
+    private let bluetoothHiFiGuardKey = "bluetoothHiFiGuard"
     private let knownDevicesKey = "knownDevices"
+    private let neverUseKey = "neverUseDevices"
+    private let hiddenMicsKey = "hiddenMics"
+    private let hiddenSpeakersKey = "hiddenSpeakers"
+    private let hiddenHeadphonesKey = "hiddenHeadphones"
+
+    // MARK: - In-Memory Cache (avoids repeated UserDefaults & JSON decoding in SwiftUI body)
+
+    private var knownDevicesByUID: [String: StoredDevice] = [:]
+    private var inputPriorities: [String] = []
+    private var speakerPriorities: [String] = []
+    private var headphonePriorities: [String] = []
+    private var deviceCategories: [String: OutputCategory] = [:]
+    private var neverUseUIDs: Set<String> = []
+    private var hiddenMicUIDs: Set<String> = []
+    private var hiddenSpeakerUIDs: Set<String> = []
+    private var hiddenHeadphoneUIDs: Set<String> = []
+    private var cachedCurrentMode: OutputCategory = .speaker
+    private var cachedIsCustomMode: Bool = false
+    private var cachedBluetoothHiFiGuard: Bool = true
+
+    init() {
+        loadFromDefaults()
+    }
+
+    private func loadFromDefaults() {
+        if let data = defaults.data(forKey: knownDevicesKey),
+           let decoded = try? JSONDecoder().decode([StoredDevice].self, from: data) {
+            knownDevicesByUID = Dictionary(decoded.map { ($0.uid, $0) }, uniquingKeysWith: { _, latest in latest })
+        }
+
+        inputPriorities = defaults.array(forKey: inputPrioritiesKey) as? [String] ?? []
+        speakerPriorities = defaults.array(forKey: speakerPrioritiesKey) as? [String] ?? []
+        headphonePriorities = defaults.array(forKey: headphonePrioritiesKey) as? [String] ?? []
+
+        if let rawCategories = defaults.dictionary(forKey: deviceCategoriesKey) as? [String: String] {
+            var parsed: [String: OutputCategory] = [:]
+            for (uid, raw) in rawCategories {
+                if let category = OutputCategory(rawValue: raw) {
+                    parsed[uid] = category
+                }
+            }
+            deviceCategories = parsed
+        }
+
+        neverUseUIDs = Set(defaults.array(forKey: neverUseKey) as? [String] ?? [])
+        hiddenMicUIDs = Set(defaults.array(forKey: hiddenMicsKey) as? [String] ?? [])
+        hiddenSpeakerUIDs = Set(defaults.array(forKey: hiddenSpeakersKey) as? [String] ?? [])
+        hiddenHeadphoneUIDs = Set(defaults.array(forKey: hiddenHeadphonesKey) as? [String] ?? [])
+
+        if let rawMode = defaults.string(forKey: currentModeKey),
+           let mode = OutputCategory(rawValue: rawMode) {
+            cachedCurrentMode = mode
+        }
+        cachedIsCustomMode = defaults.bool(forKey: customModeKey)
+        if defaults.object(forKey: bluetoothHiFiGuardKey) != nil {
+            cachedBluetoothHiFiGuard = defaults.bool(forKey: bluetoothHiFiGuardKey)
+        } else {
+            cachedBluetoothHiFiGuard = true
+        }
+    }
 
     // MARK: - Known Devices (Persistent Memory)
 
     func getKnownDevices() -> [StoredDevice] {
-        guard let data = defaults.data(forKey: knownDevicesKey),
-              let devices = try? JSONDecoder().decode([StoredDevice].self, from: data) else {
-            return []
-        }
-        return devices
+        Array(knownDevicesByUID.values)
     }
 
-    func rememberDevice(_ uid: String, name: String, isInput: Bool) {
-        var known = getKnownDevices()
+    /// Batches remembering multiple connected devices into a single JSON encode/write
+    /// and skips unnecessary writes when metadata is unchanged and fresh (< 60s).
+    func rememberDevices(_ devices: [AudioDevice]) {
         let now = Date()
-        if let index = known.firstIndex(where: { $0.uid == uid }) {
-            // Update name and lastSeen
-            known[index] = StoredDevice(uid: uid, name: name, isInput: isInput, lastSeen: now)
-        } else {
-            known.append(StoredDevice(uid: uid, name: name, isInput: isInput, lastSeen: now))
+        var didChange = false
+
+        for device in devices {
+            let isInput = device.type == .input
+            if let existing = knownDevicesByUID[device.uid] {
+                let nameChanged = existing.name != device.name
+                let typeChanged = existing.isInput != isInput
+                let isStale = now.timeIntervalSince(existing.lastSeen) >= 60
+                if nameChanged || typeChanged || isStale {
+                    knownDevicesByUID[device.uid] = StoredDevice(
+                        uid: device.uid,
+                        name: device.name,
+                        isInput: isInput,
+                        lastSeen: now
+                    )
+                    didChange = true
+                }
+            } else {
+                knownDevicesByUID[device.uid] = StoredDevice(
+                    uid: device.uid,
+                    name: device.name,
+                    isInput: isInput,
+                    lastSeen: now
+                )
+                didChange = true
+            }
         }
-        saveKnownDevices(known)
+
+        if didChange {
+            persistKnownDevices()
+        }
     }
 
     func getStoredDevice(uid: String) -> StoredDevice? {
-        getKnownDevices().first { $0.uid == uid }
+        knownDevicesByUID[uid]
     }
 
     func forgetDevice(_ uid: String) {
-        var known = getKnownDevices()
-        known.removeAll { $0.uid == uid }
-        saveKnownDevices(known)
+        guard knownDevicesByUID.removeValue(forKey: uid) != nil else { return }
+        persistKnownDevices()
     }
 
-    private func saveKnownDevices(_ devices: [StoredDevice]) {
-        if let data = try? JSONEncoder().encode(devices) {
+    private func persistKnownDevices() {
+        if let data = try? JSONEncoder().encode(Array(knownDevicesByUID.values)) {
             defaults.set(data, forKey: knownDevicesKey)
         }
     }
@@ -84,173 +158,177 @@ class PriorityManager {
     // MARK: - Mode Management
 
     var currentMode: OutputCategory {
-        get {
-            guard let raw = defaults.string(forKey: currentModeKey),
-                  let mode = OutputCategory(rawValue: raw) else {
-                return .speaker
-            }
-            return mode
-        }
+        get { cachedCurrentMode }
         set {
+            guard cachedCurrentMode != newValue else { return }
+            cachedCurrentMode = newValue
             defaults.set(newValue.rawValue, forKey: currentModeKey)
         }
     }
 
     var isCustomMode: Bool {
-        get { defaults.bool(forKey: customModeKey) }
-        set { defaults.set(newValue, forKey: customModeKey) }
+        get { cachedIsCustomMode }
+        set {
+            guard cachedIsCustomMode != newValue else { return }
+            cachedIsCustomMode = newValue
+            defaults.set(newValue, forKey: customModeKey)
+        }
+    }
+
+    var bluetoothHiFiGuard: Bool {
+        get { cachedBluetoothHiFiGuard }
+        set {
+            guard cachedBluetoothHiFiGuard != newValue else { return }
+            cachedBluetoothHiFiGuard = newValue
+            defaults.set(newValue, forKey: bluetoothHiFiGuardKey)
+        }
     }
 
     // MARK: - Device Categories
 
     func getCategory(for device: AudioDevice) -> OutputCategory {
-        let categories = defaults.dictionary(forKey: deviceCategoriesKey) as? [String: String] ?? [:]
-        if let raw = categories[device.uid], let category = OutputCategory(rawValue: raw) {
-            return category
+        if let explicit = deviceCategories[device.uid] {
+            return explicit
         }
-        // Default headphone-like devices to headphone category
-        if HeadphoneDetection.isHeadphone(deviceName: device.name) {
+        if device.isWiredHeadphone || HeadphoneDetection.isHeadphone(deviceName: device.name) {
             return .headphone
         }
         return .speaker
     }
 
     func setCategory(_ category: OutputCategory, for device: AudioDevice) {
-        var categories = defaults.dictionary(forKey: deviceCategoriesKey) as? [String: String] ?? [:]
-        categories[device.uid] = category.rawValue
-        defaults.set(categories, forKey: deviceCategoriesKey)
+        deviceCategories[device.uid] = category
+        let rawMap = deviceCategories.mapValues { $0.rawValue }
+        defaults.set(rawMap, forKey: deviceCategoriesKey)
     }
 
     // MARK: - Never Use Devices (never auto-selected)
 
-    private let neverUseKey = "neverUseDevices"
-
     func isNeverUse(_ device: AudioDevice) -> Bool {
-        let list = defaults.array(forKey: neverUseKey) as? [String] ?? []
-        return list.contains(device.uid)
+        neverUseUIDs.contains(device.uid)
     }
 
     func setNeverUse(_ device: AudioDevice, neverUse: Bool) {
-        var list = defaults.array(forKey: neverUseKey) as? [String] ?? []
+        let changed: Bool
         if neverUse {
-            if !list.contains(device.uid) {
-                list.append(device.uid)
-            }
+            changed = neverUseUIDs.insert(device.uid).inserted
         } else {
-            list.removeAll { $0 == device.uid }
+            changed = neverUseUIDs.remove(device.uid) != nil
         }
-        defaults.set(list, forKey: neverUseKey)
+        if changed {
+            defaults.set(Array(neverUseUIDs), forKey: neverUseKey)
+        }
     }
 
     // MARK: - Hidden Devices (per category)
 
-    private let hiddenMicsKey = "hiddenMics"
-    private let hiddenSpeakersKey = "hiddenSpeakers"
-    private let hiddenHeadphonesKey = "hiddenHeadphones"
-
     func isHidden(_ device: AudioDevice) -> Bool {
-        let key = hiddenKey(for: device)
-        let hidden = defaults.array(forKey: key) as? [String] ?? []
-        return hidden.contains(device.uid)
+        if device.type == .input {
+            return hiddenMicUIDs.contains(device.uid)
+        }
+        return isHidden(device, inCategory: getCategory(for: device))
     }
 
     func isHidden(_ device: AudioDevice, inCategory category: OutputCategory) -> Bool {
-        let key = category == .speaker ? hiddenSpeakersKey : hiddenHeadphonesKey
-        let hidden = defaults.array(forKey: key) as? [String] ?? []
-        return hidden.contains(device.uid)
+        switch category {
+        case .speaker: return hiddenSpeakerUIDs.contains(device.uid)
+        case .headphone: return hiddenHeadphoneUIDs.contains(device.uid)
+        }
     }
 
     func hideDevice(_ device: AudioDevice) {
-        let key = hiddenKey(for: device)
-        var hidden = defaults.array(forKey: key) as? [String] ?? []
-        if !hidden.contains(device.uid) {
-            hidden.append(device.uid)
-            defaults.set(hidden, forKey: key)
+        if device.type == .input {
+            if hiddenMicUIDs.insert(device.uid).inserted {
+                defaults.set(Array(hiddenMicUIDs), forKey: hiddenMicsKey)
+            }
+        } else {
+            hideDevice(device, inCategory: getCategory(for: device))
         }
     }
 
     func hideDevice(_ device: AudioDevice, inCategory category: OutputCategory) {
-        let key = category == .speaker ? hiddenSpeakersKey : hiddenHeadphonesKey
-        var hidden = defaults.array(forKey: key) as? [String] ?? []
-        if !hidden.contains(device.uid) {
-            hidden.append(device.uid)
-            defaults.set(hidden, forKey: key)
+        switch category {
+        case .speaker:
+            if hiddenSpeakerUIDs.insert(device.uid).inserted {
+                defaults.set(Array(hiddenSpeakerUIDs), forKey: hiddenSpeakersKey)
+            }
+        case .headphone:
+            if hiddenHeadphoneUIDs.insert(device.uid).inserted {
+                defaults.set(Array(hiddenHeadphoneUIDs), forKey: hiddenHeadphonesKey)
+            }
         }
     }
 
     func unhideDevice(_ device: AudioDevice) {
-        let key = hiddenKey(for: device)
-        var hidden = defaults.array(forKey: key) as? [String] ?? []
-        hidden.removeAll { $0 == device.uid }
-        defaults.set(hidden, forKey: key)
+        if device.type == .input {
+            if hiddenMicUIDs.remove(device.uid) != nil {
+                defaults.set(Array(hiddenMicUIDs), forKey: hiddenMicsKey)
+            }
+        } else {
+            unhideDevice(device, fromCategory: getCategory(for: device))
+        }
     }
 
     func unhideDevice(_ device: AudioDevice, fromCategory category: OutputCategory) {
-        let key = category == .speaker ? hiddenSpeakersKey : hiddenHeadphonesKey
-        var hidden = defaults.array(forKey: key) as? [String] ?? []
-        hidden.removeAll { $0 == device.uid }
-        defaults.set(hidden, forKey: key)
-    }
-
-    private func hiddenKey(for device: AudioDevice) -> String {
-        if device.type == .input {
-            return hiddenMicsKey
-        } else {
-            let category = getCategory(for: device)
-            return category == .speaker ? hiddenSpeakersKey : hiddenHeadphonesKey
+        switch category {
+        case .speaker:
+            if hiddenSpeakerUIDs.remove(device.uid) != nil {
+                defaults.set(Array(hiddenSpeakerUIDs), forKey: hiddenSpeakersKey)
+            }
+        case .headphone:
+            if hiddenHeadphoneUIDs.remove(device.uid) != nil {
+                defaults.set(Array(hiddenHeadphoneUIDs), forKey: hiddenHeadphonesKey)
+            }
         }
     }
 
     // MARK: - Priority Management
 
     func sortByPriority(_ devices: [AudioDevice], type: AudioDeviceType) -> [AudioDevice] {
-        let key = priorityKey(for: type, category: nil)
-        return sortDevices(devices, usingKey: key)
+        sortDevices(devices, using: inputPriorities, preferMicQualityOnTie: type == .input)
     }
 
     func sortByPriority(_ devices: [AudioDevice], category: OutputCategory) -> [AudioDevice] {
-        let key = priorityKey(for: .output, category: category)
-        return sortDevices(devices, usingKey: key)
+        let priorities = category == .speaker ? speakerPriorities : headphonePriorities
+        return sortDevices(devices, using: priorities, preferMicQualityOnTie: false)
     }
 
     func savePriorities(_ devices: [AudioDevice], type: AudioDeviceType) {
-        let key = priorityKey(for: type, category: nil)
-        savePriorities(devices, key: key)
+        let uids = devices.map { $0.uid }
+        inputPriorities = uids
+        defaults.set(uids, forKey: inputPrioritiesKey)
     }
 
     func savePriorities(_ devices: [AudioDevice], category: OutputCategory) {
-        let key = priorityKey(for: .output, category: category)
-        savePriorities(devices, key: key)
+        let uids = devices.map { $0.uid }
+        switch category {
+        case .speaker:
+            speakerPriorities = uids
+            defaults.set(uids, forKey: speakerPrioritiesKey)
+        case .headphone:
+            headphonePriorities = uids
+            defaults.set(uids, forKey: headphonePrioritiesKey)
+        }
     }
 
     // MARK: - Private Helpers
 
-    private func priorityKey(for type: AudioDeviceType, category: OutputCategory?) -> String {
-        switch type {
-        case .input:
-            return inputPrioritiesKey
-        case .output:
-            switch category {
-            case .speaker, .none:
-                return speakerPrioritiesKey
-            case .headphone:
-                return headphonePrioritiesKey
-            }
-        }
-    }
-
-    private func sortDevices(_ devices: [AudioDevice], usingKey key: String) -> [AudioDevice] {
-        let priorities = defaults.array(forKey: key) as? [String] ?? []
-
+    private func sortDevices(
+        _ devices: [AudioDevice],
+        using priorities: [String],
+        preferMicQualityOnTie: Bool
+    ) -> [AudioDevice] {
+        let rankByUID = Dictionary(uniqueKeysWithValues: priorities.enumerated().map { ($1, $0) })
         return devices.sorted { a, b in
-            let indexA = priorities.firstIndex(of: a.uid) ?? Int.max
-            let indexB = priorities.firstIndex(of: b.uid) ?? Int.max
-            return indexA < indexB
+            let rankA = rankByUID[a.uid] ?? Int.max
+            let rankB = rankByUID[b.uid] ?? Int.max
+            if rankA != rankB {
+                return rankA < rankB
+            }
+            if preferMicQualityOnTie && a.transport.micQualityRank != b.transport.micQualityRank {
+                return a.transport.micQualityRank < b.transport.micQualityRank
+            }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
         }
-    }
-
-    private func savePriorities(_ devices: [AudioDevice], key: String) {
-        let uids = devices.map { $0.uid }
-        defaults.set(uids, forKey: key)
     }
 }

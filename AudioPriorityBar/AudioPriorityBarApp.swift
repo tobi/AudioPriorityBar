@@ -4,73 +4,153 @@ import CoreAudio
 @main
 struct AudioPriorityBarApp: App {
     @StateObject private var audioManager = AudioManager()
-    
+
     var body: some Scene {
         MenuBarExtra {
             MenuBarView()
                 .environmentObject(audioManager)
+                .environmentObject(audioManager.volumeController)
         } label: {
-            Image(systemName: "speaker.wave.2.fill")
+            MenuBarLabel(
+                audioManager: audioManager,
+                volumeController: audioManager.volumeController
+            )
         }
         .menuBarExtraStyle(.window)
     }
 }
 
 struct MenuBarLabel: View {
-    let volume: Float
-    let isOutputMuted: Bool
-    let isInputMuted: Bool
-    let isCustomMode: Bool
-    let mode: OutputCategory
-    let micFlash: Bool
+    @ObservedObject var audioManager: AudioManager
+    @ObservedObject var volumeController: VolumeController
 
     var body: some View {
         HStack(spacing: 2) {
-            if isInputMuted {
-                Image(systemName: micFlash ? "mic.fill" : "mic.slash.fill")
+            if volumeController.isActiveInputMuted {
+                Image(systemName: "mic.slash.fill")
             }
-            if isCustomMode {
+            if audioManager.isCustomMode {
                 Image(systemName: "hand.raised.fill")
-            } else if mode == .headphone {
+            } else if audioManager.currentMode == .headphone {
                 Image(systemName: "headphones")
             }
-            if isOutputMuted {
+            if volumeController.isActiveOutputMuted {
                 Image(systemName: "speaker.slash.fill")
             } else {
-                Image(systemName: "speaker.wave.3.fill", variableValue: Double(volume))
+                Image(systemName: "speaker.wave.3.fill", variableValue: Double(volumeController.volume))
             }
         }
     }
 }
 
-struct VolumeMeterView: View {
-    let volume: Float
-    let isMuted: Bool
-    private let barCount = 4
-    private let barSpacing: CGFloat = 1
+/// Isolated observable state for high-frequency volume and mute updates so
+/// dragging the volume slider never re-renders the device list or footer.
+@MainActor
+final class VolumeController: ObservableObject {
+    @Published var volume: Float = 0
+    @Published var isVolumeControlAvailable: Bool = true
+    @Published var mutedDeviceIds: Set<AudioObjectID> = []
+    @Published var isActiveOutputMuted: Bool = false
+    @Published var isActiveInputMuted: Bool = false
 
-    var body: some View {
-        Canvas { context, size in
-            let barWidth = (size.width - CGFloat(barCount - 1) * barSpacing) / CGFloat(barCount)
-            let filledBars = isMuted ? 0 : Int(ceil(Double(volume) * Double(barCount)))
-            for i in 0..<barCount {
-                let x = CGFloat(i) * (barWidth + barSpacing)
-                let barHeight = size.height * CGFloat(i + 1) / CGFloat(barCount)
-                let y = size.height - barHeight
-                let rect = CGRect(x: x, y: y, width: barWidth, height: barHeight)
-                let path = Path(roundedRect: rect, cornerRadius: 1)
-                if i < filledBars {
-                    context.fill(path, with: .color(isMuted ? .red : .primary))
-                } else {
-                    context.fill(path, with: .color(.primary.opacity(0.25)))
-                }
+    private let deviceService: AudioDeviceService
+    private var lastNonZeroVolume: Float = 0.5
+
+    init(deviceService: AudioDeviceService) {
+        self.deviceService = deviceService
+    }
+
+    func refreshVolume(for outputId: AudioObjectID?) {
+        let settable = deviceService.isOutputVolumeSettable(deviceId: outputId)
+        if isVolumeControlAvailable != settable {
+            isVolumeControlAvailable = settable
+        }
+        let newVolume = settable ? deviceService.getOutputVolume(deviceId: outputId) : 0
+        if newVolume > 0.01 {
+            lastNonZeroVolume = newVolume
+        }
+        if abs(volume - newVolume) > 0.001 {
+            volume = newVolume
+        }
+    }
+
+    func setVolume(_ newVolume: Float, outputId: AudioObjectID?) {
+        let clamped = max(0, min(1, newVolume))
+        volume = clamped
+        if clamped > 0.01 {
+            lastNonZeroVolume = clamped
+            if isActiveOutputMuted, let outputId {
+                deviceService.setDeviceMuted(outputId, type: .output, muted: false)
+                isActiveOutputMuted = false
+                mutedDeviceIds.remove(outputId)
             }
         }
+        deviceService.setOutputVolume(clamped, deviceId: outputId)
+    }
+
+    func toggleOutputMute(outputId: AudioObjectID?) {
+        guard let outputId else { return }
+        let targetMuted = !isActiveOutputMuted
+        deviceService.setDeviceMuted(outputId, type: .output, muted: targetMuted)
+
+        if !targetMuted && volume < 0.01 && isVolumeControlAvailable {
+            let restored = max(0.15, lastNonZeroVolume)
+            volume = restored
+            deviceService.setOutputVolume(restored, deviceId: outputId)
+        }
+
+        isActiveOutputMuted = targetMuted
+        if targetMuted {
+            mutedDeviceIds.insert(outputId)
+        } else {
+            mutedDeviceIds.remove(outputId)
+        }
+    }
+
+    func refreshMuteStatus(
+        inputs: [AudioDevice],
+        speakers: [AudioDevice],
+        headphones: [AudioDevice],
+        currentInputId: AudioObjectID?,
+        currentOutputId: AudioObjectID?
+    ) {
+        var muted: Set<AudioObjectID> = []
+        for device in inputs where device.isConnected {
+            if deviceService.isDeviceMuted(device.audioObjectID, type: .input) {
+                muted.insert(device.audioObjectID)
+            }
+        }
+        for device in speakers where device.isConnected {
+            if deviceService.isDeviceMuted(device.audioObjectID, type: .output) {
+                muted.insert(device.audioObjectID)
+            }
+        }
+        for device in headphones where device.isConnected {
+            if deviceService.isDeviceMuted(device.audioObjectID, type: .output) {
+                muted.insert(device.audioObjectID)
+            }
+        }
+
+        if mutedDeviceIds != muted {
+            mutedDeviceIds = muted
+        }
+        let outputMuted = currentOutputId.map { muted.contains($0) } ?? false
+        if isActiveOutputMuted != outputMuted {
+            isActiveOutputMuted = outputMuted
+        }
+        let inputMuted = currentInputId.map { muted.contains($0) } ?? false
+        if isActiveInputMuted != inputMuted {
+            isActiveInputMuted = inputMuted
+        }
+    }
+
+    func isDeviceMuted(_ device: AudioDevice) -> Bool {
+        mutedDeviceIds.contains(device.audioObjectID)
     }
 }
 
 @MainActor
-class AudioManager: ObservableObject {
+final class AudioManager: ObservableObject {
     @Published var inputDevices: [AudioDevice] = []
     @Published var speakerDevices: [AudioDevice] = []
     @Published var headphoneDevices: [AudioDevice] = []
@@ -80,76 +160,19 @@ class AudioManager: ObservableObject {
     @Published var currentInputId: AudioObjectID?
     @Published var currentOutputId: AudioObjectID?
     @Published var currentMode: OutputCategory = .speaker
-    @Published var volume: Float = 0
     @Published var isEditMode: Bool = false
     @Published var isCustomMode: Bool = false
+    @Published var isBluetoothHiFiGuardEnabled: Bool = true
+    @Published var activeOutputMetrics: OutputAudioMetrics?
     @Published var mutedDeviceIds: Set<AudioObjectID> = []
-    @Published var isActiveOutputMuted: Bool = false
-    @Published var isActiveInputMuted: Bool = false
-    @Published var micFlashState: Bool = false
+
+    let priorityManager = PriorityManager()
+    let volumeController: VolumeController
 
     private let deviceService = AudioDeviceService()
-    private var micFlashTimer: Timer?
-    let priorityManager = PriorityManager()
     private var connectedDeviceUIDs: Set<String> = []
-
-    var menuBarIcon: String {
-        currentMode.icon
-    }
-
-    func refreshVolume() {
-        volume = deviceService.getOutputVolume()
-    }
-
-    func refreshMuteStatus() {
-        var muted: Set<AudioObjectID> = []
-        for device in inputDevices where device.isConnected {
-            if deviceService.isDeviceMuted(device.id, type: .input) {
-                muted.insert(device.id)
-            }
-        }
-        for device in speakerDevices where device.isConnected {
-            if deviceService.isDeviceMuted(device.id, type: .output) {
-                muted.insert(device.id)
-            }
-        }
-        for device in headphoneDevices where device.isConnected {
-            if deviceService.isDeviceMuted(device.id, type: .output) {
-                muted.insert(device.id)
-            }
-        }
-        mutedDeviceIds = muted
-        if let outputId = currentOutputId {
-            isActiveOutputMuted = muted.contains(outputId)
-        } else {
-            isActiveOutputMuted = false
-        }
-        if let inputId = currentInputId {
-            isActiveInputMuted = muted.contains(inputId)
-        } else {
-            isActiveInputMuted = false
-        }
-        if isActiveInputMuted && micFlashTimer == nil {
-            micFlashTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
-                Task { @MainActor in
-                    self?.micFlashState.toggle()
-                }
-            }
-        } else if !isActiveInputMuted && micFlashTimer != nil {
-            micFlashTimer?.invalidate()
-            micFlashTimer = nil
-            micFlashState = false
-        }
-    }
-
-    func isDeviceMuted(_ device: AudioDevice) -> Bool {
-        mutedDeviceIds.contains(device.id)
-    }
-
-    func setVolume(_ newVolume: Float) {
-        volume = newVolume
-        deviceService.setOutputVolume(newVolume)
-    }
+    private var previousConnectedUIDs: Set<String> = []
+    private var deviceChangeDebounceTask: Task<Void, Never>?
 
     var activeOutputDevices: [AudioDevice] {
         switch currentMode {
@@ -158,59 +181,80 @@ class AudioManager: ObservableObject {
         }
     }
 
+    var activeOutputDevice: AudioDevice? {
+        guard let outputId = currentOutputId else { return nil }
+        return (speakerDevices + headphoneDevices + hiddenSpeakerDevices + hiddenHeadphoneDevices)
+            .first { $0.isConnected && $0.audioObjectID == outputId }
+    }
+
+    var activeInputDevice: AudioDevice? {
+        guard let inputId = currentInputId else { return nil }
+        return (inputDevices + hiddenInputDevices)
+            .first { $0.isConnected && $0.audioObjectID == inputId }
+    }
+
+    var isActiveOutputBluetooth: Bool {
+        activeOutputDevice?.isBluetooth ?? false
+    }
+
+    var isActiveInputBluetooth: Bool {
+        activeInputDevice?.isBluetooth ?? false
+    }
+
+    var bestNonBluetoothMic: AudioDevice? {
+        let eligible = inputDevices.filter { $0.isConnected && !priorityManager.isNeverUse($0) && !$0.isBluetooth }
+        if let physical = eligible.first(where: { !$0.transport.isVirtual }) {
+            return physical
+        }
+        return eligible.first
+    }
+
     init() {
+        self.volumeController = VolumeController(deviceService: deviceService)
         currentMode = priorityManager.currentMode
         isCustomMode = priorityManager.isCustomMode
+        isBluetoothHiFiGuardEnabled = priorityManager.bluetoothHiFiGuard
+
         refreshDevices()
-        previousConnectedUIDs = connectedDeviceUIDs  // Initialize tracking
-        refreshVolume()
-        refreshMuteStatus()
-        setupDeviceChangeListener()
-        setupMuteVolumeListener()
+        previousConnectedUIDs = connectedDeviceUIDs
+        refreshVolumeAndMute()
+        refreshOutputMetrics()
+        setupListeners()
+
         if !isCustomMode {
-            applyHighestPriorityInput()
             applyHighestPriorityOutput()
+            applyHighestPriorityInput()
         }
     }
 
-    private func setupMuteVolumeListener() {
-        deviceService.onMuteOrVolumeChanged = { [weak self] in
-            Task { @MainActor in
-                self?.handleMuteOrVolumeChange()
-            }
-        }
+    deinit {
+        deviceChangeDebounceTask?.cancel()
     }
 
-    private func handleMuteOrVolumeChange() {
-        refreshMuteStatus()
-        refreshVolume()
-    }
+    // MARK: - Device Refresh & Priority Application
 
     func refreshDevices() {
         let allConnectedDevices = deviceService.getDevices()
         connectedDeviceUIDs = Set(allConnectedDevices.map { $0.uid })
-        for device in allConnectedDevices {
-            priorityManager.rememberDevice(device.uid, name: device.name, isInput: device.type == .input)
-        }
+        priorityManager.rememberDevices(allConnectedDevices)
+
         let connectedInputs = allConnectedDevices.filter { $0.type == .input }
         let connectedOutputs = allConnectedDevices.filter { $0.type == .output }
 
         if isEditMode {
             let knownDevices = priorityManager.getKnownDevices()
-            var allInputs: [AudioDevice] = connectedInputs
-            for stored in knownDevices where stored.isInput {
-                if !connectedDeviceUIDs.contains(stored.uid) {
+            var allInputs = connectedInputs
+            var allOutputs = connectedOutputs
+            for stored in knownDevices where !connectedDeviceUIDs.contains(stored.uid) {
+                if stored.isInput {
                     allInputs.append(.disconnected(uid: stored.uid, name: stored.name, type: .input))
-                }
-            }
-            var allOutputs: [AudioDevice] = connectedOutputs
-            for stored in knownDevices where !stored.isInput {
-                if !connectedDeviceUIDs.contains(stored.uid) {
+                } else {
                     allOutputs.append(.disconnected(uid: stored.uid, name: stored.name, type: .output))
                 }
             }
             inputDevices = priorityManager.sortByPriority(allInputs, type: .input)
             hiddenInputDevices = []
+
             let speakers = allOutputs.filter { priorityManager.getCategory(for: $0) == .speaker }
             let headphones = allOutputs.filter { priorityManager.getCategory(for: $0) == .headphone }
             speakerDevices = priorityManager.sortByPriority(speakers, category: .speaker)
@@ -218,9 +262,7 @@ class AudioManager: ObservableObject {
             hiddenSpeakerDevices = []
             hiddenHeadphoneDevices = []
         } else {
-            // Filter out hidden and never-use devices in normal mode
             let visibleInputs = connectedInputs.filter { !priorityManager.isHidden($0) && !priorityManager.isNeverUse($0) }
-            // Hidden inputs: regular hidden first, then never-use
             let regularHiddenInputs = connectedInputs.filter { priorityManager.isHidden($0) && !priorityManager.isNeverUse($0) }
             let neverUseInputs = connectedInputs.filter { priorityManager.isNeverUse($0) }
             inputDevices = priorityManager.sortByPriority(visibleInputs, type: .input)
@@ -228,20 +270,72 @@ class AudioManager: ObservableObject {
 
             let speakers = connectedOutputs.filter { priorityManager.getCategory(for: $0) == .speaker }
             let headphones = connectedOutputs.filter { priorityManager.getCategory(for: $0) == .headphone }
+
             let visibleSpeakers = speakers.filter { !priorityManager.isHidden($0, inCategory: .speaker) && !priorityManager.isNeverUse($0) }
             let visibleHeadphones = headphones.filter { !priorityManager.isHidden($0, inCategory: .headphone) && !priorityManager.isNeverUse($0) }
-            // Hidden outputs: regular hidden first, then never-use
             let regularHiddenSpeakers = speakers.filter { priorityManager.isHidden($0, inCategory: .speaker) && !priorityManager.isNeverUse($0) }
             let neverUseSpeakers = speakers.filter { priorityManager.isNeverUse($0) }
             let regularHiddenHeadphones = headphones.filter { priorityManager.isHidden($0, inCategory: .headphone) && !priorityManager.isNeverUse($0) }
             let neverUseHeadphones = headphones.filter { priorityManager.isNeverUse($0) }
+
             speakerDevices = priorityManager.sortByPriority(visibleSpeakers, category: .speaker)
             headphoneDevices = priorityManager.sortByPriority(visibleHeadphones, category: .headphone)
             hiddenSpeakerDevices = regularHiddenSpeakers + neverUseSpeakers
             hiddenHeadphoneDevices = regularHiddenHeadphones + neverUseHeadphones
         }
+
         currentInputId = deviceService.getCurrentDefaultDevice(type: .input)
         currentOutputId = deviceService.getCurrentDefaultDevice(type: .output)
+        refreshOutputMetrics()
+    }
+
+    func refreshOutputMetrics() {
+        guard let outputId = currentOutputId else {
+            activeOutputMetrics = nil
+            return
+        }
+        let transport = activeOutputDevice?.transport ?? deviceService.getTransportKind(deviceId: outputId)
+        let metrics = deviceService.getOutputMetrics(deviceId: outputId, transport: transport)
+        if activeOutputMetrics != metrics {
+            activeOutputMetrics = metrics
+        }
+    }
+
+    func setBluetoothHiFiGuard(_ enabled: Bool) {
+        isBluetoothHiFiGuardEnabled = enabled
+        priorityManager.bluetoothHiFiGuard = enabled
+        if enabled && isActiveOutputBluetooth {
+            applyHighestPriorityInput()
+        }
+    }
+
+    /// Forces AirPods / Bluetooth output out of HFP by routing input to the best non-Bluetooth mic.
+    func enforceBestMicForBluetooth() {
+        if !isBluetoothHiFiGuardEnabled {
+            isBluetoothHiFiGuardEnabled = true
+            priorityManager.bluetoothHiFiGuard = true
+        }
+        if let bestMic = bestNonBluetoothMic {
+            applyInputDevice(bestMic)
+        }
+    }
+
+    func refreshVolumeAndMute() {
+        volumeController.refreshVolume(for: currentOutputId)
+        volumeController.refreshMuteStatus(
+            inputs: inputDevices,
+            speakers: speakerDevices,
+            headphones: headphoneDevices,
+            currentInputId: currentInputId,
+            currentOutputId: currentOutputId
+        )
+        if mutedDeviceIds != volumeController.mutedDeviceIds {
+            mutedDeviceIds = volumeController.mutedDeviceIds
+        }
+    }
+
+    func isDeviceMuted(_ device: AudioDevice) -> Bool {
+        mutedDeviceIds.contains(device.audioObjectID)
     }
 
     func toggleEditMode() {
@@ -249,32 +343,21 @@ class AudioManager: ObservableObject {
         refreshDevices()
     }
 
-    func isDeviceConnected(_ device: AudioDevice) -> Bool {
-        connectedDeviceUIDs.contains(device.uid)
-    }
-
-    /// Tracks device UIDs from the previous refresh to detect new connections
-    private var previousConnectedUIDs: Set<String> = []
-    
     func setMode(_ mode: OutputCategory) {
         currentMode = mode
         priorityManager.currentMode = mode
         if !isCustomMode {
             applyHighestPriorityOutput()
+            applyHighestPriorityInput()
         }
-    }
-
-    func toggleMode() {
-        let newMode: OutputCategory = currentMode == .speaker ? .headphone : .speaker
-        setMode(newMode)
     }
 
     func setCustomMode(_ enabled: Bool) {
         isCustomMode = enabled
         priorityManager.isCustomMode = enabled
         if !enabled {
-            applyHighestPriorityInput()
             applyHighestPriorityOutput()
+            applyHighestPriorityInput()
         }
     }
 
@@ -353,7 +436,6 @@ class AudioManager: ObservableObject {
     func moveInputDevice(from source: IndexSet, to destination: Int) {
         inputDevices.move(fromOffsets: source, toOffset: destination)
         priorityManager.savePriorities(inputDevices, type: .input)
-        // Switch to top input if it's connected
         if let topInput = inputDevices.first, topInput.isConnected {
             applyInputDevice(topInput)
         }
@@ -362,7 +444,6 @@ class AudioManager: ObservableObject {
     func moveSpeakerDevice(from source: IndexSet, to destination: Int) {
         speakerDevices.move(fromOffsets: source, toOffset: destination)
         priorityManager.savePriorities(speakerDevices, category: .speaker)
-        // Switch to top speaker only if we're in speaker mode and top speaker is connected
         if currentMode == .speaker, let topSpeaker = speakerDevices.first, topSpeaker.isConnected {
             applyOutputDevice(topSpeaker)
         }
@@ -371,8 +452,7 @@ class AudioManager: ObservableObject {
     func moveHeadphoneDevice(from source: IndexSet, to destination: Int) {
         headphoneDevices.move(fromOffsets: source, toOffset: destination)
         priorityManager.savePriorities(headphoneDevices, category: .headphone)
-        // Switch to top headphone if it's connected
-        if let topHeadphone = headphoneDevices.first, topHeadphone.isConnected {
+        if currentMode == .headphone, let topHeadphone = headphoneDevices.first, topHeadphone.isConnected {
             applyOutputDevice(topHeadphone)
         }
     }
@@ -386,73 +466,127 @@ class AudioManager: ObservableObject {
     }
 
     private func applyInputDevice(_ device: AudioDevice) {
-        deviceService.setDefaultDevice(device.id, type: .input)
-        currentInputId = device.id
+        guard device.audioObjectID != currentInputId else { return }
+        deviceService.setDefaultDevice(device.audioObjectID, type: .input)
+        currentInputId = device.audioObjectID
     }
 
     private func applyOutputDevice(_ device: AudioDevice) {
-        deviceService.setDefaultDevice(device.id, type: .output)
-        currentOutputId = device.id
+        guard device.audioObjectID != currentOutputId else { return }
+        deviceService.setDefaultDevice(device.audioObjectID, type: .output)
+        currentOutputId = device.audioObjectID
+        refreshVolumeAndMute()
+        refreshOutputMetrics()
+        if !isCustomMode && isBluetoothHiFiGuardEnabled && device.isBluetooth {
+            applyHighestPriorityInput()
+        }
     }
 
     private func applyHighestPriorityInput() {
+        if isBluetoothHiFiGuardEnabled && isActiveOutputBluetooth,
+           let bestNonBTMic = bestNonBluetoothMic {
+            applyInputDevice(bestNonBTMic)
+            return
+        }
         if let first = inputDevices.first(where: { $0.isConnected && !priorityManager.isNeverUse($0) }) {
             applyInputDevice(first)
         }
     }
 
     private func applyHighestPriorityOutput() {
-        let devices = activeOutputDevices
-        if let first = devices.first(where: { $0.isConnected && !priorityManager.isNeverUse($0) }) {
+        if let first = activeOutputDevices.first(where: { $0.isConnected && !priorityManager.isNeverUse($0) }) {
             applyOutputDevice(first)
         }
-        refreshMuteStatus()
+        refreshVolumeAndMute()
     }
 
-    private func setupDeviceChangeListener() {
-        deviceService.onDevicesChanged = { [weak self] in
+    // MARK: - CoreAudio Event Handling
+
+    private func setupListeners() {
+        deviceService.onDeviceListChanged = { [weak self] in
             Task { @MainActor in
-                self?.handleDeviceChange()
+                self?.scheduleDeviceListRefresh()
+            }
+        }
+        deviceService.onDefaultDeviceChanged = { [weak self] in
+            Task { @MainActor in
+                self?.handleDefaultDeviceChange()
+            }
+        }
+        deviceService.onMuteOrVolumeChanged = { [weak self] in
+            Task { @MainActor in
+                self?.refreshVolumeAndMute()
+            }
+        }
+        deviceService.onSampleRateChanged = { [weak self] in
+            Task { @MainActor in
+                self?.refreshOutputMetrics()
             }
         }
         deviceService.startListening()
     }
 
-    private func handleDeviceChange() {
-        let oldConnectedUIDs = previousConnectedUIDs
-        refreshDevices()
-        refreshMuteStatus()
-        
-        // Detect newly connected devices
-        let newlyConnectedUIDs = connectedDeviceUIDs.subtracting(oldConnectedUIDs)
-        previousConnectedUIDs = connectedDeviceUIDs
-        
-        if !isCustomMode {
-            // Auto-switch mode only when a new headphone connects or all headphones disconnect
-            autoSwitchModeIfNeeded(newlyConnectedUIDs: newlyConnectedUIDs)
-            applyHighestPriorityInput()
-            applyHighestPriorityOutput()
+    /// Coalesces rapid CoreAudio hardware notification bursts (e.g. USB-C docks or Bluetooth connects).
+    private func scheduleDeviceListRefresh() {
+        deviceChangeDebounceTask?.cancel()
+        deviceChangeDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            self?.handleDeviceListChange()
         }
     }
-    
-    /// Automatically switches between headphone and speaker mode based on device connections.
-    /// Only triggers on:
-    /// 1. A new headphone device connects → switch to headphone mode
-    /// 2. All headphones disconnect → switch to speaker mode
+
+    private func handleDefaultDeviceChange() {
+        let newInput = deviceService.getCurrentDefaultDevice(type: .input)
+        let newOutput = deviceService.getCurrentDefaultDevice(type: .output)
+        if currentInputId != newInput {
+            currentInputId = newInput
+        }
+        if currentOutputId != newOutput {
+            currentOutputId = newOutput
+        }
+        refreshVolumeAndMute()
+        refreshOutputMetrics()
+
+        // Defend against macOS or call apps hijacking input to a Bluetooth mic while AirPods/BT output is active.
+        if !isCustomMode && isBluetoothHiFiGuardEnabled && isActiveOutputBluetooth {
+            if let inputId = currentInputId,
+               deviceService.getTransportKind(deviceId: inputId).isBluetooth,
+               let bestMic = bestNonBluetoothMic,
+               bestMic.audioObjectID != inputId {
+                applyInputDevice(bestMic)
+            }
+        }
+    }
+
+    private func handleDeviceListChange() {
+        let oldConnectedUIDs = previousConnectedUIDs
+        refreshDevices()
+
+        let newlyConnectedUIDs = connectedDeviceUIDs.subtracting(oldConnectedUIDs)
+        previousConnectedUIDs = connectedDeviceUIDs
+
+        if !isCustomMode {
+            autoSwitchModeIfNeeded(newlyConnectedUIDs: newlyConnectedUIDs)
+            applyHighestPriorityOutput()
+            applyHighestPriorityInput()
+        } else {
+            refreshVolumeAndMute()
+            refreshOutputMetrics()
+        }
+    }
+
     private func autoSwitchModeIfNeeded(newlyConnectedUIDs: Set<String>) {
         let connectedHeadphones = headphoneDevices.filter { $0.isConnected }
         let hasConnectedHeadphones = !connectedHeadphones.isEmpty
         let hasConnectedSpeakers = speakerDevices.contains { $0.isConnected }
-        
-        // Check if a new headphone just connected
+
         let newHeadphoneConnected = connectedHeadphones.contains { newlyConnectedUIDs.contains($0.uid) }
-        
+
         if newHeadphoneConnected && currentMode != .headphone {
-            // A new headphone just connected - switch to headphone mode
             currentMode = .headphone
             priorityManager.currentMode = .headphone
         } else if !hasConnectedHeadphones && hasConnectedSpeakers && currentMode == .headphone {
-            // All headphones disconnected - switch back to speaker mode
             currentMode = .speaker
             priorityManager.currentMode = .speaker
         }

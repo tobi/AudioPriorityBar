@@ -21,10 +21,15 @@ struct MenuBarView: View {
             .headerSurfaceBackground()
             .animation(.smooth(duration: 0.2), value: audioManager.isActiveOutputBluetooth)
 
+            #if compiler(>=6.2)
             if #unavailable(macOS 26.0) {
                 Divider()
                     .padding(.horizontal, 12)
             }
+            #else
+            Divider()
+                .padding(.horizontal, 12)
+            #endif
 
             ScrollView {
                 VStack(spacing: 18) {
@@ -92,10 +97,15 @@ struct MenuBarView: View {
             .frame(maxHeight: 420)
             .softScrollEdges()
 
+            #if compiler(>=6.2)
             if #unavailable(macOS 26.0) {
                 Divider()
                     .padding(.horizontal, 12)
             }
+            #else
+            Divider()
+                .padding(.horizontal, 12)
+            #endif
 
             // Footer
             FooterControlsView()
@@ -111,6 +121,7 @@ struct FooterControlsView: View {
     @EnvironmentObject var audioManager: AudioManager
 
     var body: some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: 8) {
                 footerContent
@@ -118,6 +129,9 @@ struct FooterControlsView: View {
         } else {
             footerContent
         }
+        #else
+        footerContent
+        #endif
     }
 
     private var footerContent: some View {
@@ -169,9 +183,11 @@ struct FooterControlsView: View {
     }
 
     private var editButtonForeground: Color {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             return audioManager.isEditMode ? .white : .primary
         }
+        #endif
         return audioManager.isEditMode ? .accentColor : .secondary
     }
 }
@@ -181,6 +197,7 @@ struct ModeToggleView: View {
     @Namespace private var modeNamespace
 
     var body: some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: 6) {
                 HStack(spacing: 6) {
@@ -247,6 +264,9 @@ struct ModeToggleView: View {
         } else {
             legacyModeToggle
         }
+        #else
+        legacyModeToggle
+        #endif
     }
 
     private var legacyModeToggle: some View {
@@ -708,24 +728,33 @@ struct BluetoothHiFiBannerView: View {
 extension View {
     @ViewBuilder
     func headerSurfaceBackground() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
         } else {
             self.background(Color.primary.opacity(0.02))
         }
+        #else
+        self.background(Color.primary.opacity(0.02))
+        #endif
     }
 
     @ViewBuilder
     func softScrollEdges() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self.scrollEdgeEffectStyle(.soft, for: .vertical)
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 
     @ViewBuilder
     func footerPillChrome(isEmphasized: Bool, tint: Color = .accentColor.opacity(0.25)) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .padding(.horizontal, 10)
@@ -740,10 +769,14 @@ extension View {
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 
     @ViewBuilder
     func footerCircleChrome() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .frame(width: 26, height: 26)
@@ -752,5 +785,8 @@ extension View {
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 }

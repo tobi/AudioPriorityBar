@@ -20,6 +20,7 @@ struct DeviceListView: View {
     private let rowHeight: CGFloat = 32
 
     var body: some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: 4) {
                 deviceRows
@@ -27,6 +28,9 @@ struct DeviceListView: View {
         } else {
             deviceRows
         }
+        #else
+        deviceRows
+        #endif
     }
 
     private var deviceRows: some View {
@@ -400,6 +404,7 @@ struct DropIndicatorLine: View {
 private extension View {
     @ViewBuilder
     func deviceRowSurface(isActive: Bool, isHovering: Bool, isDragging: Bool) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             if isDragging {
                 self.glassEffect(
@@ -418,24 +423,35 @@ private extension View {
                 )
             }
         } else {
-            self
-                .background(
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(isActive ? Color.accentColor.opacity(0.12) : (isHovering ? Color.primary.opacity(0.06) : Color.clear))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(isDragging ? Color.accentColor : (isActive ? Color.accentColor.opacity(0.8) : Color.clear), lineWidth: isDragging ? 2 : 1.5)
-                )
+            legacyDeviceRowSurface(isActive: isActive, isHovering: isHovering, isDragging: isDragging)
         }
+        #else
+        legacyDeviceRowSurface(isActive: isActive, isHovering: isHovering, isDragging: isDragging)
+        #endif
+    }
+
+    private func legacyDeviceRowSurface(isActive: Bool, isHovering: Bool, isDragging: Bool) -> some View {
+        self
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(isActive ? Color.accentColor.opacity(0.12) : (isHovering ? Color.primary.opacity(0.06) : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(isDragging ? Color.accentColor : (isActive ? Color.accentColor.opacity(0.8) : Color.clear), lineWidth: isDragging ? 2 : 1.5)
+            )
     }
 
     @ViewBuilder
     func mutedBadgeSurface() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self.glassEffect(.regular.tint(.red.opacity(0.85)), in: .capsule)
         } else {
             self.background(Capsule().fill(Color.red))
         }
+        #else
+        self.background(Capsule().fill(Color.red))
+        #endif
     }
 }

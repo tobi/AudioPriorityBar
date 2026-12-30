@@ -26,7 +26,7 @@ struct StoredDevice: Codable, Equatable {
 }
 
 final class PriorityManager {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     private let inputPrioritiesKey = "inputPriorities"
     private let speakerPrioritiesKey = "speakerPriorities"
@@ -56,7 +56,8 @@ final class PriorityManager {
     private var cachedIsCustomMode: Bool = false
     private var cachedBluetoothHiFiGuard: Bool = true
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         loadFromDefaults()
     }
 
